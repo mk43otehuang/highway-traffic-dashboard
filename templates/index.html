@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Highway Traffic Vision</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header><div><p class="eyebrow">YOLOv8 · Flask · Vehicle Tracking</p><h1>高速公路車流辨識與比較</h1></div><button id="reset">重設跨線計數</button></header>
+  <main>
+    <section class="streams">
+      <article class="stream-card"><div class="stream-head"><div><p class="stream-label">SOURCE A</p><h2>traffic_demo.mp4</h2></div><span id="badge-a" class="badge">STARTING</span></div><img src="/video/a" alt="Stream A traffic video"></article>
+      <article class="stream-card"><div class="stream-head"><div><p class="stream-label">SOURCE B</p><h2>國道一號南向 1K+000</h2></div><span id="badge-b" class="badge">STARTING</span></div><img src="/video/b" alt="Stream B traffic video"><p class="camera-note">站點頁面：<a href="{{ camera_page }}" target="_blank" rel="noopener">開啟 1968 CCTV</a>。未設定合法的直接串流端點時，系統顯示 MP4 備援。</p></article>
+    </section>
+    <section class="comparison"><div class="section-title"><div><p class="eyebrow">LIVE COMPARISON</p><h2>車種與通過計數比較</h2></div><p id="updated">更新中</p></div><div id="comparison-grid" class="comparison-grid"></div></section>
+    <section class="method"><h2>計數原理</h2><p>模型偵測 COCO 類別 car、truck、bus。系統以中心點追蹤 ID，只有同一 ID 首次跨越虛擬計數線時才累積通過量，避免將每一影格的同一車輛重複計數。</p><p>提示：網頁 URL 供瀏覽與確認站點，並非可直接交給 OpenCV 的串流 URL。可在 <code>.env</code> 設定 <code>CAMERA_STREAM_URL</code> 為經授權的直接影像端點。</p></section>
+  </main>
+  <script src="{{ url_for('static', filename='dashboard.js') }}"></script>
+</body></html>
