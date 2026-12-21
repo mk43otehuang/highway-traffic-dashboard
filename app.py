@@ -16,18 +16,23 @@ def make_worker() -> StreamWorker:
     camera_endpoint = os.getenv("CAMERA_STREAM_URL", DEFAULT_CAMERA_MJPEG).strip()
     return StreamWorker(
         video_path=BASE_DIR / "traffic_demo.mp4",
-        model_path=BASE_DIR / "yolov8n.pt",
+        model_path=BASE_DIR / "yolov8n.onnx",
         camera_page=DEFAULT_CAMERA_PAGE,
         camera_endpoint=camera_endpoint,
         confidence=float(os.getenv("YOLO_CONFIDENCE", "0.35")),
         count_line_ratio=float(os.getenv("COUNT_LINE_RATIO", "0.60")),
+        inference_size=int(os.getenv("YOLO_IMAGE_SIZE", "320")),
+        prefer_snapshot=os.getenv("CLOUD_MODE", "").lower() == "true",
     )
 
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
 worker = make_worker()
-worker.start()
+# Windows multiprocessing imports app.py again in the inference child.  Do not
+# start a second Flask worker during that bootstrap import.
+if __name__ != "__mp_main__":
+    worker.start()
 
 
 @app.get("/")

@@ -12,3 +12,7 @@ services:
         value: "0.35"
       - key: COUNT_LINE_RATIO
         value: "0.60"
+      - key: YOLO_IMAGE_SIZE
+        value: "320"
+      - key: CLOUD_MODE
+        value: "true"

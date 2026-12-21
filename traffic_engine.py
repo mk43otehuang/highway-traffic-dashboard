@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import csv
+import multiprocessing as mp
+import os
+import queue
 import threading
 import time
 from collections import Counter, deque
@@ -13,7 +16,6 @@ from urllib.request import Request, urlopen
 
 import cv2
 import numpy as np
-from ultralytics import YOLO
 
 DEFAULT_CAMERA_PAGE = "https://www.1968services.tw/cam/n1-s-1k+000"
 DEFAULT_CAMERA_MJPEG = "https://cctvn.freeway.gov.tw/abs2mjpg/bmjpg?camera=10110"
@@ -70,6 +72,72 @@ class CentroidTracker:
             if frame_no - track.last_seen <= self.max_missing
         }
         return detections
+
+
+class YoloOnnxDetector:
+    """Small OpenCV-DNN YOLOv8 runtime for low-resource cloud deployment."""
+
+    def __init__(self, model_path: Path, image_size: int = 320) -> None:
+        self.net = cv2.dnn.readNetFromONNX(str(model_path))
+        self.image_size = image_size
+
+    def predict(self, frame: np.ndarray, confidence: float) -> list[dict]:
+        height, width = frame.shape[:2]
+        blob = cv2.dnn.blobFromImage(
+            frame, scalefactor=1 / 255.0, size=(self.image_size, self.image_size),
+            swapRB=True, crop=False,
+        )
+        self.net.setInput(blob)
+        output = self.net.forward()[0].T  # YOLOv8 ONNX: 84 x 2100 -> 2100 x 84
+        boxes: list[list[int]] = []
+        scores: list[float] = []
+        class_ids: list[int] = []
+        for row in output:
+            class_id = int(np.argmax(row[4:]))
+            score = float(row[4 + class_id])
+            if class_id not in VEHICLE_CLASSES or score < confidence:
+                continue
+            cx, cy, box_w, box_h = row[:4]
+            x = int((cx - box_w / 2) * width / self.image_size)
+            y = int((cy - box_h / 2) * height / self.image_size)
+            w = int(box_w * width / self.image_size)
+            h = int(box_h * height / self.image_size)
+            boxes.append([x, y, w, h])
+            scores.append(score)
+            class_ids.append(class_id)
+        indices = cv2.dnn.NMSBoxes(boxes, scores, confidence, 0.45)
+        detections: list[dict] = []
+        for index in np.array(indices).reshape(-1):
+            x, y, w, h = boxes[int(index)]
+            detections.append({
+                "box": (max(0, x), max(0, y), min(width - 1, x + w), min(height - 1, y + h)),
+                "center": (x + w // 2, y + h // 2),
+                "label": VEHICLE_CLASSES[class_ids[int(index)]],
+                "confidence": scores[int(index)],
+            })
+        return detections
+
+
+def inference_process(model_path: str, image_size: int, confidence: float, tasks, results) -> None:
+    """Run OpenCV DNN outside Flask's process so CPU inference cannot block HTTP."""
+    try:
+        detector = YoloOnnxDetector(Path(model_path), image_size)
+        results.put(("ready",))
+    except Exception as exc:
+        results.put(("error", str(exc)))
+        return
+    while True:
+        try:
+            item = tasks.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        if item is None:
+            return
+        key, frame = item
+        try:
+            results.put(("result", key, frame, detector.predict(frame, confidence)))
+        except Exception as exc:
+            results.put(("stream_error", key, str(exc)))
 
 
 class SnapshotCapture:
@@ -136,66 +204,94 @@ class StreamWorker:
     stream_keys = ("a", "b")
 
     def __init__(self, video_path: Path, model_path: Path, camera_page: str,
-                 camera_endpoint: str, confidence: float, count_line_ratio: float) -> None:
+                 camera_endpoint: str, confidence: float, count_line_ratio: float,
+                 inference_size: int = 320, prefer_snapshot: bool = False) -> None:
         self.video_path = video_path
         self.model_path = model_path
         self.camera_page = camera_page
         self.camera_endpoint = camera_endpoint or DEFAULT_CAMERA_MJPEG
         self.confidence = confidence
         self.count_line_ratio = count_line_ratio
+        self.inference_size = inference_size
+        self.prefer_snapshot = prefer_snapshot
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.model_ready = False
         self._thread: Optional[threading.Thread] = None
+        self._process: Optional[mp.Process] = None
+        self._tasks = None
+        self._results = None
         self.streams = {
             "a": StreamState("a", "Stream A · traffic_demo.mp4", str(video_path), str(video_path)),
             "b": StreamState("b", "Stream B · 國道一號南向 1K+000", camera_endpoint or camera_page, str(video_path)),
         }
     def start(self) -> None:
-        """Load YOLO before accepting MJPEG clients.
-
-        This deliberately runs model construction in the Gunicorn worker's main
-        thread.  On a small cloud CPU, loading it in a background thread while
-        two clients continuously request placeholder JPEGs can starve PyTorch.
-        """
-        try:
-            model = YOLO(str(self.model_path))
-            self.model_ready = True
-        except Exception as exc:  # render a readable dashboard if model setup fails
-            with self.lock:
-                for state in self.streams.values():
-                    state.status, state.error = "ERROR", f"Model failed: {exc}"
-                    state.frame = self._message_frame("Model unavailable", state.error)
-            return
-        self._thread = threading.Thread(
-            target=self._run, args=(model,), name="traffic-inference", daemon=True
+        """Start capture in Flask and DNN inference in a separate process."""
+        context = mp.get_context("fork" if os.name != "nt" else "spawn")
+        self._tasks = context.Queue(maxsize=2)
+        self._results = context.Queue(maxsize=4)
+        self._process = context.Process(
+            target=inference_process,
+            args=(str(self.model_path), self.inference_size, self.confidence, self._tasks, self._results),
+            daemon=True,
         )
+        self._process.start()
+        self._thread = threading.Thread(target=self._run, name="traffic-capture", daemon=True)
         self._thread.start()
 
     def _open_capture(self, state: StreamState):
         """Open B's official MJPEG endpoint, then its official JPEG snapshot, then MP4."""
         if state.key == "b":
-            capture = cv2.VideoCapture(self.camera_endpoint)
-            first_ok, _ = capture.read() if capture.isOpened() else (False, None)
-            if first_ok:
-                state.source_label = "LIVE · official CCTV MJPEG"
-                return capture, False
-            capture.release()
+            if not self.prefer_snapshot:
+                capture = cv2.VideoCapture(self.camera_endpoint)
+                first_ok, _ = capture.read() if capture.isOpened() else (False, None)
+                if first_ok:
+                    state.source_label = "LIVE · official CCTV MJPEG"
+                    return capture, False
+                capture.release()
             snapshot = SnapshotCapture(DEFAULT_CAMERA_SNAPSHOT)
             snapshot_ok, _ = snapshot.read()
             if snapshot_ok:
                 state.source_label = "LIVE · official CCTV snapshot (1 s refresh)"
-                state.error = "MJPEG unavailable; using official snapshot fallback."
+                state.error = "Cloud mode uses the official snapshot to keep the web service responsive."
                 return snapshot, False
             state.error = "CCTV MJPEG and snapshot unavailable; using MP4 fallback."
         capture = cv2.VideoCapture(str(self.video_path))
         state.source_label = "MP4 · local fallback" if state.key == "b" else "MP4 · local file"
         return capture, True
 
-    def _run(self, model: YOLO) -> None:
+    def _apply_result(self, state: StreamState, frame: np.ndarray, detections: list[dict]) -> None:
+        rendered = self._annotate(state, frame, detections)
+        with self.lock:
+            state.status = "ONLINE"
+            state.frame = rendered
+
+    def _read_results(self) -> None:
+        if self._results is None:
+            return
+        while True:
+            try:
+                item = self._results.get_nowait()
+            except queue.Empty:
+                return
+            kind = item[0]
+            if kind == "ready":
+                self.model_ready = True
+            elif kind == "error":
+                with self.lock:
+                    for state in self.streams.values():
+                        state.status, state.error = "ERROR", f"Model failed: {item[1]}"
+            elif kind == "stream_error":
+                with self.lock:
+                    self.streams[item[1]].error = f"Inference failed: {item[2]}"
+            elif kind == "result":
+                self._apply_result(self.streams[item[1]], item[2], item[3])
+
+    def _run(self) -> None:
         captures: Dict[str, tuple[object, bool]] = {}
-        previous_time = time.perf_counter()
+        last_submit: Dict[str, float] = {key: 0.0 for key in self.streams}
         while not self.stop_event.is_set():
+            self._read_results()
             for key, state in self.streams.items():
                 if key not in captures:
                     captures[key] = self._open_capture(state)
@@ -211,32 +307,31 @@ class StreamWorker:
                         with self.lock:
                             state.status, state.error = "RETRYING", "Frame read failed; reconnecting."
                         continue
-                result = model.predict(frame, classes=list(VEHICLE_CLASSES), conf=self.confidence,
-                                       imgsz=640, verbose=False)[0]
-                rendered = self._annotate(state, frame, result)
-                now = time.perf_counter()
                 with self.lock:
-                    state.fps = 1 / max(now - previous_time, 0.001)
-                    state.status = "ONLINE"
-                    state.frame = rendered
-                previous_time = now
-            time.sleep(0.001)
+                    if state.status != "ONLINE":
+                        state.status = "PROCESSING" if self.model_ready else "STARTING"
+                    state.frame = frame.copy()
+                # One frame every two seconds is enough for the free-tier demo.
+                if self.model_ready and self._tasks is not None and time.monotonic() - last_submit[key] >= 2:
+                    try:
+                        # Do not pickle full-HD images into the process queue.
+                        # A 320x180 analysis frame is sufficient for the demo
+                        # and keeps the web worker responsive on free CPU.
+                        analysis_frame = cv2.resize(frame, (320, 180))
+                        self._tasks.put_nowait((key, analysis_frame))
+                        last_submit[key] = time.monotonic()
+                    except queue.Full:
+                        pass
+            # Cloud display needs only a few refreshed frames per second.
+            # Yield generously so Flask can answer browser and health requests.
+            time.sleep(0.4)
         for capture, _ in captures.values():
             capture.release()
 
-    def _annotate(self, state: StreamState, frame: np.ndarray, result) -> np.ndarray:
+    def _annotate(self, state: StreamState, frame: np.ndarray, detections: list[dict]) -> np.ndarray:
         output = frame.copy()
         height, width = output.shape[:2]
         line_y = int(height * self.count_line_ratio)
-        detections = []
-        if result.boxes is not None:
-            for box in result.boxes:
-                class_id = int(box.cls[0])
-                if class_id not in VEHICLE_CLASSES:
-                    continue
-                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                detections.append({"box": (x1, y1, x2, y2), "center": ((x1 + x2) // 2, (y1 + y2) // 2),
-                                   "label": VEHICLE_CLASSES[class_id], "confidence": float(box.conf[0])})
         with self.lock:
             state.frame_no += 1
             detections = state.tracker.update(detections, state.frame_no)
@@ -306,3 +401,10 @@ class StreamWorker:
 
     def stop(self) -> None:
         self.stop_event.set()
+        if self._tasks is not None:
+            try:
+                self._tasks.put_nowait(None)
+            except queue.Full:
+                pass
+        if self._process is not None and self._process.is_alive():
+            self._process.terminate()
