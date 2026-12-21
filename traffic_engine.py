@@ -146,11 +146,30 @@ class StreamWorker:
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.model_ready = False
+        self._thread: Optional[threading.Thread] = None
         self.streams = {
             "a": StreamState("a", "Stream A · traffic_demo.mp4", str(video_path), str(video_path)),
             "b": StreamState("b", "Stream B · 國道一號南向 1K+000", camera_endpoint or camera_page, str(video_path)),
         }
-        self._thread = threading.Thread(target=self._run, name="traffic-inference", daemon=True)
+    def start(self) -> None:
+        """Load YOLO before accepting MJPEG clients.
+
+        This deliberately runs model construction in the Gunicorn worker's main
+        thread.  On a small cloud CPU, loading it in a background thread while
+        two clients continuously request placeholder JPEGs can starve PyTorch.
+        """
+        try:
+            model = YOLO(str(self.model_path))
+            self.model_ready = True
+        except Exception as exc:  # render a readable dashboard if model setup fails
+            with self.lock:
+                for state in self.streams.values():
+                    state.status, state.error = "ERROR", f"Model failed: {exc}"
+                    state.frame = self._message_frame("Model unavailable", state.error)
+            return
+        self._thread = threading.Thread(
+            target=self._run, args=(model,), name="traffic-inference", daemon=True
+        )
         self._thread.start()
 
     def _open_capture(self, state: StreamState):
@@ -173,17 +192,7 @@ class StreamWorker:
         state.source_label = "MP4 · local fallback" if state.key == "b" else "MP4 · local file"
         return capture, True
 
-    def _run(self) -> None:
-        try:
-            model = YOLO(str(self.model_path))
-            self.model_ready = True
-        except Exception as exc:  # renders a readable dashboard even if model setup fails
-            with self.lock:
-                for state in self.streams.values():
-                    state.status, state.error = "ERROR", f"Model failed: {exc}"
-                    state.frame = self._message_frame("Model unavailable", state.error)
-            return
-
+    def _run(self, model: YOLO) -> None:
         captures: Dict[str, tuple[object, bool]] = {}
         previous_time = time.perf_counter()
         while not self.stop_event.is_set():
@@ -270,7 +279,9 @@ class StreamWorker:
             ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 82])
             if ok:
                 yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + encoded.tobytes() + b"\r\n"
-            time.sleep(0.06)
+            # While the model starts, do not consume a free cloud CPU by
+            # repeatedly encoding the same placeholder at video-frame speed.
+            time.sleep(0.5 if frame is None else 0.06)
 
     def snapshot(self) -> dict:
         with self.lock:

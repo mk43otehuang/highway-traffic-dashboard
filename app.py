@@ -27,6 +27,7 @@ def make_worker() -> StreamWorker:
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
 worker = make_worker()
+worker.start()
 
 
 @app.get("/")
