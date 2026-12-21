@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import csv
-import multiprocessing as mp
 import os
-import queue
 import threading
 import time
 from collections import Counter, deque
@@ -118,28 +116,6 @@ class YoloOnnxDetector:
         return detections
 
 
-def inference_process(model_path: str, image_size: int, confidence: float, tasks, results) -> None:
-    """Run OpenCV DNN outside Flask's process so CPU inference cannot block HTTP."""
-    try:
-        detector = YoloOnnxDetector(Path(model_path), image_size)
-        results.put(("ready",))
-    except Exception as exc:
-        results.put(("error", str(exc)))
-        return
-    while True:
-        try:
-            item = tasks.get(timeout=0.5)
-        except queue.Empty:
-            continue
-        if item is None:
-            return
-        key, frame = item
-        try:
-            results.put(("result", key, frame, detector.predict(frame, confidence)))
-        except Exception as exc:
-            results.put(("stream_error", key, str(exc)))
-
-
 class SnapshotCapture:
     """OpenCV-like reader for a periodically refreshed JPEG CCTV snapshot."""
 
@@ -218,26 +194,34 @@ class StreamWorker:
         self.stop_event = threading.Event()
         self.model_ready = False
         self._thread: Optional[threading.Thread] = None
-        self._process: Optional[mp.Process] = None
-        self._tasks = None
-        self._results = None
+        self._model_thread: Optional[threading.Thread] = None
+        self._detector: Optional[YoloOnnxDetector] = None
         self.streams = {
             "a": StreamState("a", "Stream A · traffic_demo.mp4", str(video_path), str(video_path)),
             "b": StreamState("b", "Stream B · 國道一號南向 1K+000", camera_endpoint or camera_page, str(video_path)),
         }
     def start(self) -> None:
-        """Start capture in Flask and DNN inference in a separate process."""
-        context = mp.get_context("fork" if os.name != "nt" else "spawn")
-        self._tasks = context.Queue(maxsize=2)
-        self._results = context.Queue(maxsize=4)
-        self._process = context.Process(
-            target=inference_process,
-            args=(str(self.model_path), self.inference_size, self.confidence, self._tasks, self._results),
-            daemon=True,
-        )
-        self._process.start()
+        """Load ONNX independently while capture starts immediately.
+
+        Render's free web workers do not reliably keep a child process alive;
+        OpenCV DNN releases Python's GIL during inference, so a background
+        thread keeps HTTP responses and the live preview available.
+        """
+        self._model_thread = threading.Thread(target=self._load_model, name="onnx-loader", daemon=True)
+        self._model_thread.start()
         self._thread = threading.Thread(target=self._run, name="traffic-capture", daemon=True)
         self._thread.start()
+
+    def _load_model(self) -> None:
+        try:
+            cv2.setNumThreads(1)
+            self._detector = YoloOnnxDetector(self.model_path, self.inference_size)
+            self.model_ready = True
+        except Exception as exc:
+            message = f"Model failed: {exc}"
+            with self.lock:
+                for state in self.streams.values():
+                    state.status, state.error = "ERROR", message
 
     def _open_capture(self, state: StreamState):
         """Open B's official MJPEG endpoint, then its official JPEG snapshot, then MP4."""
@@ -266,32 +250,10 @@ class StreamWorker:
             state.status = "ONLINE"
             state.frame = rendered
 
-    def _read_results(self) -> None:
-        if self._results is None:
-            return
-        while True:
-            try:
-                item = self._results.get_nowait()
-            except queue.Empty:
-                return
-            kind = item[0]
-            if kind == "ready":
-                self.model_ready = True
-            elif kind == "error":
-                with self.lock:
-                    for state in self.streams.values():
-                        state.status, state.error = "ERROR", f"Model failed: {item[1]}"
-            elif kind == "stream_error":
-                with self.lock:
-                    self.streams[item[1]].error = f"Inference failed: {item[2]}"
-            elif kind == "result":
-                self._apply_result(self.streams[item[1]], item[2], item[3])
-
     def _run(self) -> None:
         captures: Dict[str, tuple[object, bool]] = {}
         last_submit: Dict[str, float] = {key: 0.0 for key in self.streams}
         while not self.stop_event.is_set():
-            self._read_results()
             for key, state in self.streams.items():
                 if key not in captures:
                     captures[key] = self._open_capture(state)
@@ -312,16 +274,17 @@ class StreamWorker:
                         state.status = "PROCESSING" if self.model_ready else "STARTING"
                     state.frame = frame.copy()
                 # One frame every two seconds is enough for the free-tier demo.
-                if self.model_ready and self._tasks is not None and time.monotonic() - last_submit[key] >= 2:
+                if self.model_ready and self._detector is not None and time.monotonic() - last_submit[key] >= 3:
                     try:
-                        # Do not pickle full-HD images into the process queue.
                         # A 320x180 analysis frame is sufficient for the demo
-                        # and keeps the web worker responsive on free CPU.
+                        # and prevents free-tier CPU from being saturated.
                         analysis_frame = cv2.resize(frame, (320, 180))
-                        self._tasks.put_nowait((key, analysis_frame))
+                        detections = self._detector.predict(analysis_frame, self.confidence)
+                        self._apply_result(state, analysis_frame, detections)
                         last_submit[key] = time.monotonic()
-                    except queue.Full:
-                        pass
+                    except Exception as exc:
+                        with self.lock:
+                            state.error = f"Inference failed: {exc}"
             # Cloud display needs only a few refreshed frames per second.
             # Yield generously so Flask can answer browser and health requests.
             time.sleep(0.4)
